@@ -9,6 +9,7 @@ import {
   deleteLead,
   exportFullBackup,
   getAnalyticsSummary,
+  getDatabaseEngineName,
   getSiteState,
   importFullBackup,
   listLeads,
@@ -38,7 +39,8 @@ dotenv.config();
 
 const app = express();
 app.set('trust proxy', 1);
-const PORT = Number(process.env.PORT) || 3000;
+const rawPort = process.env.PORT;
+const PORT: number | string = rawPort && isNaN(Number(rawPort)) ? rawPort : Number(rawPort) || 3000;
 
 // Allow larger JSON bodies for base64 image/video uploads (up to 35MB)
 app.use(express.json({ limit: '35mb' }));
@@ -58,7 +60,8 @@ app.use(
 app.get('/api/health', (_req: Request, res: Response) => {
   res.json({
     status: 'online',
-    database: 'sqlite',
+    database: getDatabaseEngineName(),
+    node: process.version,
     timestamp: new Date().toISOString()
   });
 });
@@ -741,9 +744,15 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`SYNTHESE Studio server running on http://0.0.0.0:${PORT}`);
-  });
+  const onListen = () => {
+    console.log(`SYNTHESE Studio server running on ${PORT} (${getDatabaseEngineName()})`);
+  };
+
+  if (typeof PORT === 'string' || process.env.PASSENGER_APP_ENV || process.env.PASSENGER_BASE_URI) {
+    app.listen(PORT, onListen);
+  } else {
+    app.listen(PORT, '0.0.0.0', onListen);
+  }
 }
 
 startServer();

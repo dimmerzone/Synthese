@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
-import { DatabaseSync } from 'node:sqlite';
+import { createRequire } from 'module';
+import { pathToFileURL } from 'url';
 import {
   DEFAULT_CASE_STUDIES,
   DEFAULT_SERVICES,
@@ -19,65 +20,213 @@ import { sanitizeHexColor, sanitizeHref } from '../src/utils/urlSafety';
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
 const DB_PATH = path.resolve(DATA_DIR, 'studio.db');
+const JSON_DB_PATH = path.resolve(DATA_DIR, 'studio-store.json');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
-export const db = new DatabaseSync(DB_PATH);
+// Dynamically load built-in node:sqlite (Node 22.5+), falling back cleanly to atomic JSON store on Node 18/20
+const runtimeRequire =
+  typeof require === 'function'
+    ? require
+    : createRequire(
+        typeof __filename === 'string'
+          ? pathToFileURL(__filename).href
+          : import.meta.url
+      );
 
-db.exec(`
-  PRAGMA journal_mode = WAL;
-  PRAGMA foreign_keys = ON;
+interface SqliteStatement {
+  run: (...args: unknown[]) => { changes?: number | bigint };
+  get: (...args: unknown[]) => unknown;
+  all: (...args: unknown[]) => unknown[];
+}
 
-  CREATE TABLE IF NOT EXISTS admin_auth (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    password_hash TEXT NOT NULL,
-    salt TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
+interface SqliteDatabaseLike {
+  exec: (sql: string) => void;
+  prepare: (sql: string) => SqliteStatement;
+}
 
-  CREATE TABLE IF NOT EXISTS site_state (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
-    content_json TEXT NOT NULL,
-    services_json TEXT NOT NULL,
-    cases_json TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-  );
+let sqliteDb: SqliteDatabaseLike | null = null;
+try {
+  const sqliteMod = runtimeRequire('node:sqlite') as {
+    DatabaseSync?: new (filePath: string) => SqliteDatabaseLike;
+  };
+  if (sqliteMod && typeof sqliteMod.DatabaseSync === 'function') {
+    sqliteDb = new sqliteMod.DatabaseSync(DB_PATH);
+  }
+} catch {
+  sqliteDb = null;
+}
 
-  CREATE TABLE IF NOT EXISTS leads (
-    id TEXT PRIMARY KEY,
-    created_at TEXT NOT NULL,
-    source TEXT NOT NULL,
-    name TEXT NOT NULL,
-    company TEXT DEFAULT '',
-    contact_type TEXT NOT NULL,
-    contact_value TEXT NOT NULL,
-    additional_contacts TEXT DEFAULT '',
-    service TEXT NOT NULL,
-    budget TEXT DEFAULT '',
-    timeline TEXT DEFAULT '',
-    details TEXT DEFAULT '',
-    attached_files_json TEXT DEFAULT '[]',
-    locale TEXT NOT NULL DEFAULT 'ru',
-    status TEXT NOT NULL DEFAULT 'new',
-    notes TEXT DEFAULT ''
-  );
+export function getDatabaseEngineName(): 'sqlite' | 'json-store' {
+  return sqliteDb ? 'sqlite' : 'json-store';
+}
 
-  CREATE TABLE IF NOT EXISTS analytics_events (
-    id TEXT PRIMARY KEY,
-    type TEXT NOT NULL,
-    label TEXT NOT NULL,
-    details TEXT DEFAULT '',
-    created_at TEXT NOT NULL
-  );
+interface JsonStoreShape {
+  admin_auth: { password_hash: string; salt: string; updated_at: string } | null;
+  site_state: {
+    content_json: string;
+    services_json: string;
+    cases_json: string;
+    updated_at: string;
+  } | null;
+  leads: Record<string, unknown>[];
+  analytics_events: { id: string; type: string; label: string; details: string; created_at: string }[];
+  backup_logs: { id: number; timestamp: string; count: number; status: string }[];
+  next_backup_id: number;
+}
 
-  CREATE TABLE IF NOT EXISTS backup_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL,
-    records_count INTEGER NOT NULL,
-    status TEXT NOT NULL
-  );
-`);
+let cachedJsonStore: JsonStoreShape | null = null;
+
+function createSeededJsonStore(): JsonStoreShape {
+  const now = new Date().toISOString();
+  return {
+    admin_auth: null,
+    site_state: {
+      content_json: JSON.stringify(DEFAULT_SITE_CONTENT),
+      services_json: JSON.stringify(DEFAULT_SERVICES),
+      cases_json: JSON.stringify(DEFAULT_CASE_STUDIES),
+      updated_at: now
+    },
+    leads: [
+      {
+        id: 'lead-demo-001',
+        created_at: new Date(Date.now() - 3600000 * 36).toISOString(),
+        source: 'calculator',
+        name: 'Александр Воронов',
+        company: 'AURA Botanica',
+        contact_type: 'telegram',
+        contact_value: '@voronov_brand',
+        additional_contacts: 'TG: @voronov_brand | Email: a.voronov@aurabotanica.by',
+        service: 'Рекламный / имиджевый фильм',
+        budget: '25 – 60 тыс. BYN',
+        timeline: '3–4 недели (оптимально)',
+        details: 'Запуск линейки премиальной парфюмерии, нужна макросъёмка флакона + CG-жидкости.',
+        attached_files_json: '[]',
+        locale: 'ru',
+        status: 'new',
+        notes: 'Отправить тритмент и смету до среды'
+      },
+      {
+        id: 'lead-demo-002',
+        created_at: new Date(Date.now() - 3600000 * 14).toISOString(),
+        source: 'brief_modal',
+        name: 'Elena Rostova',
+        company: 'TechFin Global',
+        contact_type: 'email',
+        contact_value: 'elena.rostova@techfin.io',
+        additional_contacts: 'Email: elena.rostova@techfin.io',
+        service: '3D CGI & VFX',
+        budget: '$8 000 – $18 000',
+        timeline: '1–2 месяца',
+        details: 'Full 3D product launch film and kinetic visual identity package.',
+        attached_files_json: '[]',
+        locale: 'en',
+        status: 'in_progress',
+        notes: 'Согласовали созвон с арт-директором'
+      }
+    ],
+    analytics_events: [],
+    backup_logs: [
+      {
+        id: 1,
+        timestamp: now,
+        count: 2,
+        status: 'JSON Store Initialized (Ready)'
+      }
+    ],
+    next_backup_id: 2
+  };
+}
+
+function readJsonStore(): JsonStoreShape {
+  if (cachedJsonStore) return cachedJsonStore;
+  if (fs.existsSync(JSON_DB_PATH)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(JSON_DB_PATH, 'utf-8')) as Partial<JsonStoreShape>;
+      const base = createSeededJsonStore();
+      cachedJsonStore = {
+        admin_auth: parsed.admin_auth ?? null,
+        site_state: parsed.site_state ?? base.site_state,
+        leads: Array.isArray(parsed.leads) ? parsed.leads : base.leads,
+        analytics_events: Array.isArray(parsed.analytics_events) ? parsed.analytics_events : [],
+        backup_logs: Array.isArray(parsed.backup_logs) ? parsed.backup_logs : base.backup_logs,
+        next_backup_id: Number(parsed.next_backup_id) || 2
+      };
+      return cachedJsonStore;
+    } catch {
+      // Fall through to re-seed cleanly if file corrupted
+    }
+  }
+  cachedJsonStore = createSeededJsonStore();
+  writeJsonStore(cachedJsonStore);
+  return cachedJsonStore;
+}
+
+function writeJsonStore(store: JsonStoreShape) {
+  cachedJsonStore = store;
+  const tmpPath = `${JSON_DB_PATH}.${process.pid}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(store, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, JSON_DB_PATH);
+}
+
+if (sqliteDb) {
+  sqliteDb.exec(`
+    PRAGMA journal_mode = WAL;
+    PRAGMA foreign_keys = ON;
+
+    CREATE TABLE IF NOT EXISTS admin_auth (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      password_hash TEXT NOT NULL,
+      salt TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS site_state (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      content_json TEXT NOT NULL,
+      services_json TEXT NOT NULL,
+      cases_json TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS leads (
+      id TEXT PRIMARY KEY,
+      created_at TEXT NOT NULL,
+      source TEXT NOT NULL,
+      name TEXT NOT NULL,
+      company TEXT DEFAULT '',
+      contact_type TEXT NOT NULL,
+      contact_value TEXT NOT NULL,
+      additional_contacts TEXT DEFAULT '',
+      service TEXT NOT NULL,
+      budget TEXT DEFAULT '',
+      timeline TEXT DEFAULT '',
+      details TEXT DEFAULT '',
+      attached_files_json TEXT DEFAULT '[]',
+      locale TEXT NOT NULL DEFAULT 'ru',
+      status TEXT NOT NULL DEFAULT 'new',
+      notes TEXT DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS analytics_events (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      label TEXT NOT NULL,
+      details TEXT DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS backup_logs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      timestamp TEXT NOT NULL,
+      records_count INTEGER NOT NULL,
+      status TEXT NOT NULL
+    );
+  `);
+} else {
+  readJsonStore();
+}
 
 function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
@@ -282,10 +431,11 @@ export function sanitizeSiteBundle(raw: Partial<SiteStateBundle>): SiteStateBund
   };
 }
 
-function seedInitialData() {
-  const existingSite = db.prepare('SELECT id FROM site_state WHERE id = 1').get();
+function seedInitialSqliteData() {
+  if (!sqliteDb) return;
+  const existingSite = sqliteDb.prepare('SELECT id FROM site_state WHERE id = 1').get();
   if (!existingSite) {
-    db.prepare(
+    sqliteDb.prepare(
       'INSERT INTO site_state (id, content_json, services_json, cases_json, updated_at) VALUES (1, ?, ?, ?, ?)'
     ).run(
       JSON.stringify(DEFAULT_SITE_CONTENT),
@@ -295,9 +445,9 @@ function seedInitialData() {
     );
   }
 
-  const leadsCountRow = db.prepare('SELECT COUNT(*) as cnt FROM leads').get() as { cnt: number };
+  const leadsCountRow = sqliteDb.prepare('SELECT COUNT(*) as cnt FROM leads').get() as { cnt: number };
   if (!leadsCountRow || leadsCountRow.cnt === 0) {
-    const insertLead = db.prepare(`
+    const insertLead = sqliteDb.prepare(`
       INSERT INTO leads (
         id, created_at, source, name, company, contact_type, contact_value,
         additional_contacts, service, budget, timeline, details, attached_files_json, locale, status, notes
@@ -343,9 +493,9 @@ function seedInitialData() {
     );
   }
 
-  const backupRow = db.prepare('SELECT COUNT(*) as cnt FROM backup_logs').get() as { cnt: number };
+  const backupRow = sqliteDb.prepare('SELECT COUNT(*) as cnt FROM backup_logs').get() as { cnt: number };
   if (!backupRow || backupRow.cnt === 0) {
-    db.prepare('INSERT INTO backup_logs (timestamp, records_count, status) VALUES (?, ?, ?)').run(
+    sqliteDb.prepare('INSERT INTO backup_logs (timestamp, records_count, status) VALUES (?, ?, ?)').run(
       new Date().toISOString(),
       2,
       'SQLite Initialized (Ready)'
@@ -353,30 +503,45 @@ function seedInitialData() {
   }
 }
 
-seedInitialData();
+seedInitialSqliteData();
 
 export function getAdminCredential(): { password_hash: string; salt: string } | null {
-  const row = db
+  if (!sqliteDb) {
+    const store = readJsonStore();
+    return store.admin_auth
+      ? { password_hash: store.admin_auth.password_hash, salt: store.admin_auth.salt }
+      : null;
+  }
+  const row = sqliteDb
     .prepare('SELECT password_hash, salt FROM admin_auth WHERE id = 1')
     .get() as { password_hash: string; salt: string } | undefined;
   return row || null;
 }
 
 export function setAdminCredential(passwordHash: string, salt: string) {
-  db.prepare(`
+  const now = new Date().toISOString();
+  if (!sqliteDb) {
+    const store = readJsonStore();
+    store.admin_auth = { password_hash: passwordHash, salt, updated_at: now };
+    writeJsonStore(store);
+    return;
+  }
+  sqliteDb.prepare(`
     INSERT INTO admin_auth (id, password_hash, salt, updated_at)
     VALUES (1, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       password_hash = excluded.password_hash,
       salt = excluded.salt,
       updated_at = excluded.updated_at
-  `).run(passwordHash, salt, new Date().toISOString());
+  `).run(passwordHash, salt, now);
 }
 
 export function getSiteState(): SiteStateBundle {
-  const row = db
-    .prepare('SELECT content_json, services_json, cases_json FROM site_state WHERE id = 1')
-    .get() as { content_json: string; services_json: string; cases_json: string } | undefined;
+  const row = sqliteDb
+    ? (sqliteDb
+        .prepare('SELECT content_json, services_json, cases_json FROM site_state WHERE id = 1')
+        .get() as { content_json: string; services_json: string; cases_json: string } | undefined)
+    : readJsonStore().site_state || undefined;
 
   if (!row) {
     return {
@@ -403,7 +568,21 @@ export function getSiteState(): SiteStateBundle {
 
 export function saveSiteState(bundle: Partial<SiteStateBundle>): SiteStateBundle {
   const sanitized = sanitizeSiteBundle(bundle);
-  db.prepare(`
+  const now = new Date().toISOString();
+
+  if (!sqliteDb) {
+    const store = readJsonStore();
+    store.site_state = {
+      content_json: JSON.stringify(sanitized.content),
+      services_json: JSON.stringify(sanitized.services),
+      cases_json: JSON.stringify(sanitized.caseStudies),
+      updated_at: now
+    };
+    writeJsonStore(store);
+    return sanitized;
+  }
+
+  sqliteDb.prepare(`
     INSERT INTO site_state (id, content_json, services_json, cases_json, updated_at)
     VALUES (1, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
@@ -415,7 +594,7 @@ export function saveSiteState(bundle: Partial<SiteStateBundle>): SiteStateBundle
     JSON.stringify(sanitized.content),
     JSON.stringify(sanitized.services),
     JSON.stringify(sanitized.caseStudies),
-    new Date().toISOString()
+    now
   );
   return sanitized;
 }
@@ -462,7 +641,13 @@ function mapLeadRow(row: Record<string, unknown>): StoredLeadRow {
 }
 
 export function listLeads(): StoredLeadRow[] {
-  const rows = db
+  if (!sqliteDb) {
+    const store = readJsonStore();
+    return [...store.leads]
+      .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+      .map(mapLeadRow);
+  }
+  const rows = sqliteDb
     .prepare('SELECT * FROM leads ORDER BY created_at DESC')
     .all() as Record<string, unknown>[];
   return rows.map(mapLeadRow);
@@ -502,34 +687,64 @@ export function createLead(input: Partial<LeadPayload> & { contact?: string }): 
   const company = String(input.company || '').slice(0, 120);
   const additionalContacts = String(input.additionalContacts || '').slice(0, 300);
 
-  db.prepare(`
-    INSERT INTO leads (
-      id, created_at, source, name, company, contact_type, contact_value,
-      additional_contacts, service, budget, timeline, details, attached_files_json, locale, status, notes
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', '')
-  `).run(
-    id,
-    createdAt,
-    source,
-    name,
-    company,
-    contactType,
-    contactValue,
-    additionalContacts,
-    service,
-    budget,
-    timeline,
-    details,
-    JSON.stringify(attachedFiles),
-    locale
-  );
+  if (!sqliteDb) {
+    const store = readJsonStore();
+    store.leads.unshift({
+      id,
+      created_at: createdAt,
+      source,
+      name,
+      company,
+      contact_type: contactType,
+      contact_value: contactValue,
+      additional_contacts: additionalContacts,
+      service,
+      budget,
+      timeline,
+      details,
+      attached_files_json: JSON.stringify(attachedFiles),
+      locale,
+      status: 'new',
+      notes: ''
+    });
+    store.backup_logs.unshift({
+      id: store.next_backup_id++,
+      timestamp: createdAt,
+      count: store.leads.length,
+      status: 'Lead Saved to JSON Store'
+    });
+    if (store.backup_logs.length > 50) store.backup_logs.length = 50;
+    writeJsonStore(store);
+  } else {
+    sqliteDb.prepare(`
+      INSERT INTO leads (
+        id, created_at, source, name, company, contact_type, contact_value,
+        additional_contacts, service, budget, timeline, details, attached_files_json, locale, status, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'new', '')
+    `).run(
+      id,
+      createdAt,
+      source,
+      name,
+      company,
+      contactType,
+      contactValue,
+      additionalContacts,
+      service,
+      budget,
+      timeline,
+      details,
+      JSON.stringify(attachedFiles),
+      locale
+    );
 
-  const countRow = db.prepare('SELECT COUNT(*) as cnt FROM leads').get() as { cnt: number };
-  db.prepare('INSERT INTO backup_logs (timestamp, records_count, status) VALUES (?, ?, ?)').run(
-    createdAt,
-    countRow?.cnt || 1,
-    'Lead Saved to SQLite'
-  );
+    const countRow = sqliteDb.prepare('SELECT COUNT(*) as cnt FROM leads').get() as { cnt: number };
+    sqliteDb.prepare('INSERT INTO backup_logs (timestamp, records_count, status) VALUES (?, ?, ?)').run(
+      createdAt,
+      countRow?.cnt || 1,
+      'Lead Saved to SQLite'
+    );
+  }
 
   return {
     id,
@@ -552,49 +767,116 @@ export function createLead(input: Partial<LeadPayload> & { contact?: string }): 
 }
 
 export function updateLead(id: string, patch: { status?: LeadStatus; notes?: string }): boolean {
-  const existing = db.prepare('SELECT id, status, notes FROM leads WHERE id = ?').get(id) as
+  const allowedStatuses: LeadStatus[] = ['new', 'in_progress', 'quoted', 'archived'];
+
+  if (!sqliteDb) {
+    const store = readJsonStore();
+    const target = store.leads.find((l) => String(l.id) === id);
+    if (!target) return false;
+    const nextStatus = patch.status && allowedStatuses.includes(patch.status)
+      ? patch.status
+      : String(target.status || 'new');
+    const nextNotes = typeof patch.notes === 'string' ? patch.notes.slice(0, 2000) : String(target.notes || '');
+    target.status = nextStatus;
+    target.notes = nextNotes;
+    writeJsonStore(store);
+    return true;
+  }
+
+  const existing = sqliteDb.prepare('SELECT id, status, notes FROM leads WHERE id = ?').get(id) as
     | { id: string; status: string; notes: string }
     | undefined;
   if (!existing) return false;
 
-  const allowedStatuses: LeadStatus[] = ['new', 'in_progress', 'quoted', 'archived'];
   const nextStatus = patch.status && allowedStatuses.includes(patch.status) ? patch.status : existing.status;
   const nextNotes = typeof patch.notes === 'string' ? patch.notes.slice(0, 2000) : existing.notes;
 
-  db.prepare('UPDATE leads SET status = ?, notes = ? WHERE id = ?').run(nextStatus, nextNotes, id);
+  sqliteDb.prepare('UPDATE leads SET status = ?, notes = ? WHERE id = ?').run(nextStatus, nextNotes, id);
   return true;
 }
 
 export function deleteLead(id: string): boolean {
-  const res = db.prepare('DELETE FROM leads WHERE id = ?').run(id);
+  if (!sqliteDb) {
+    const store = readJsonStore();
+    const prevLen = store.leads.length;
+    store.leads = store.leads.filter((l) => String(l.id) !== id);
+    if (store.leads.length === prevLen) return false;
+    writeJsonStore(store);
+    return true;
+  }
+  const res = sqliteDb.prepare('DELETE FROM leads WHERE id = ?').run(id);
   return Number(res.changes) > 0;
 }
 
 export function logAnalyticsEvent(type: string, label: string, details = '') {
   const id = `ev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
   const createdAt = new Date().toISOString();
-  db.prepare('INSERT INTO analytics_events (id, type, label, details, created_at) VALUES (?, ?, ?, ?, ?)').run(
+  const safeType = String(type || 'event').slice(0, 60);
+  const safeLabel = String(label || '').slice(0, 240);
+  const safeDetails = String(details || '').slice(0, 500);
+
+  if (!sqliteDb) {
+    const store = readJsonStore();
+    store.analytics_events.unshift({
+      id,
+      type: safeType,
+      label: safeLabel,
+      details: safeDetails,
+      created_at: createdAt
+    });
+    if (store.analytics_events.length > 500) store.analytics_events.length = 500;
+    writeJsonStore(store);
+    return { id, type: safeType, label: safeLabel, timestamp: createdAt };
+  }
+
+  sqliteDb.prepare('INSERT INTO analytics_events (id, type, label, details, created_at) VALUES (?, ?, ?, ?, ?)').run(
     id,
-    String(type || 'event').slice(0, 60),
-    String(label || '').slice(0, 240),
-    String(details || '').slice(0, 500),
+    safeType,
+    safeLabel,
+    safeDetails,
     createdAt
   );
-  return { id, type, label, timestamp: createdAt };
+  return { id, type: safeType, label: safeLabel, timestamp: createdAt };
 }
 
 export function getAnalyticsSummary() {
-  const totalRow = db.prepare('SELECT COUNT(*) as cnt FROM analytics_events').get() as { cnt: number };
-  const grouped = db
+  if (!sqliteDb) {
+    const store = readJsonStore();
+    const countsByType: Record<string, number> = {};
+    for (const ev of store.analytics_events) {
+      countsByType[ev.type] = (countsByType[ev.type] || 0) + 1;
+    }
+    const leadsByStatus: Record<string, number> = {};
+    for (const l of store.leads) {
+      const st = String(l.status || 'new');
+      leadsByStatus[st] = (leadsByStatus[st] || 0) + 1;
+    }
+    return {
+      totalEvents: store.analytics_events.length,
+      countsByType,
+      leadsByStatus,
+      recentEvents: store.analytics_events.slice(0, 40).map((r) => ({
+        id: r.id,
+        type: r.type,
+        label: r.label,
+        details: r.details,
+        timestamp: r.created_at
+      })),
+      backups: store.backup_logs.slice(0, 15)
+    };
+  }
+
+  const totalRow = sqliteDb.prepare('SELECT COUNT(*) as cnt FROM analytics_events').get() as { cnt: number };
+  const grouped = sqliteDb
     .prepare('SELECT type, COUNT(*) as cnt FROM analytics_events GROUP BY type')
     .all() as { type: string; cnt: number }[];
-  const recent = db
+  const recent = sqliteDb
     .prepare('SELECT id, type, label, details, created_at FROM analytics_events ORDER BY created_at DESC LIMIT 40')
     .all() as { id: string; type: string; label: string; details: string; created_at: string }[];
-  const leadsStats = db
+  const leadsStats = sqliteDb
     .prepare('SELECT status, COUNT(*) as cnt FROM leads GROUP BY status')
     .all() as { status: string; cnt: number }[];
-  const backups = db
+  const backups = sqliteDb
     .prepare('SELECT id, timestamp, records_count as count, status FROM backup_logs ORDER BY id DESC LIMIT 15')
     .all() as { id: number; timestamp: string; count: number; status: string }[];
 
@@ -626,9 +908,11 @@ export function getAnalyticsSummary() {
 export function exportFullBackup() {
   const site = getSiteState();
   const leads = listLeads();
-  const backups = db
-    .prepare('SELECT timestamp, records_count as count, status FROM backup_logs ORDER BY id DESC LIMIT 20')
-    .all();
+  const backups = sqliteDb
+    ? sqliteDb
+        .prepare('SELECT timestamp, records_count as count, status FROM backup_logs ORDER BY id DESC LIMIT 20')
+        .all()
+    : readJsonStore().backup_logs.slice(0, 20);
 
   return {
     exportedAt: new Date().toISOString(),
@@ -647,7 +931,56 @@ export function importFullBackup(payload: Record<string, unknown>) {
 
   let importedLeads = 0;
   if (Array.isArray(payload.leads)) {
-    const upsert = db.prepare(`
+    if (!sqliteDb) {
+      const store = readJsonStore();
+      for (const item of payload.leads) {
+        if (!isPlainObject(item) || !item.name) continue;
+        const contactValue = String(item.contactValue || item.contact || '').trim();
+        if (!contactValue) continue;
+        const id = String(item.id || `lead-${Date.now().toString(36)}-${importedLeads}`);
+        const status = ['new', 'in_progress', 'quoted', 'archived'].includes(String(item.status))
+          ? String(item.status)
+          : 'new';
+        const notes = String(item.notes || '').slice(0, 2000);
+        const existing = store.leads.find((l) => String(l.id) === id);
+        if (existing) {
+          existing.status = status;
+          existing.notes = notes;
+        } else {
+          store.leads.push({
+            id,
+            created_at: String(item.createdAt || new Date().toISOString()),
+            source: String(item.source || 'calculator'),
+            name: String(item.name).slice(0, 120),
+            company: String(item.company || '').slice(0, 120),
+            contact_type: String(item.contactType || 'telegram'),
+            contact_value: contactValue.slice(0, 200),
+            additional_contacts: String(item.additionalContacts || '').slice(0, 300),
+            service: String(item.service || 'Commercial Inquiry').slice(0, 180),
+            budget: String(item.budget || '').slice(0, 120),
+            timeline: String(item.timeline || '').slice(0, 120),
+            details: String(item.details || '').slice(0, 4000),
+            attached_files_json: JSON.stringify(
+              Array.isArray(item.attachedFileNames) ? item.attachedFileNames : []
+            ),
+            locale: item.locale === 'en' ? 'en' : 'ru',
+            status,
+            notes
+          });
+        }
+        importedLeads++;
+      }
+      store.backup_logs.unshift({
+        id: store.next_backup_id++,
+        timestamp: new Date().toISOString(),
+        count: importedLeads,
+        status: 'Restored from JSON Snapshot'
+      });
+      writeJsonStore(store);
+      return { importedLeads };
+    }
+
+    const upsert = sqliteDb.prepare(`
       INSERT INTO leads (
         id, created_at, source, name, company, contact_type, contact_value,
         additional_contacts, service, budget, timeline, details, attached_files_json, locale, status, notes
@@ -682,13 +1015,13 @@ export function importFullBackup(payload: Record<string, unknown>) {
       );
       importedLeads++;
     }
-  }
 
-  db.prepare('INSERT INTO backup_logs (timestamp, records_count, status) VALUES (?, ?, ?)').run(
-    new Date().toISOString(),
-    importedLeads,
-    'Restored from JSON Snapshot'
-  );
+    sqliteDb.prepare('INSERT INTO backup_logs (timestamp, records_count, status) VALUES (?, ?, ?)').run(
+      new Date().toISOString(),
+      importedLeads,
+      'Restored from JSON Snapshot'
+    );
+  }
 
   return { importedLeads };
 }

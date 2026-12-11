@@ -1,92 +1,65 @@
-# Деплой сайта и бэкенда на хостинг (Fornex WEB-50 / VPS)
+# Деплой сайта и бэкенда на хостинг (Fornex WEB-50 / cPanel / VPS)
 
-Бэкенд уже полностью готов и входит в этот архив (`server.ts`, база данных SQLite `data/studio.db`, потоковая загрузка видео до 5 ГБ в `data/uploads/`, CRM заявок, админка `/admin`, SEO `robots.txt` и `sitemap.xml`). Писать отдельный сервер не нужно.
+Бэкенд уже полностью готов и входит в этот проект (`server.ts` → `dist/server.cjs`, корневая точка входа `app.js`, база данных SQLite/JSON в `data/`, потоковая загрузка видео до 5 ГБ в `data/uploads/`, CRM заявок, админка `/admin`, SEO `robots.txt` и `sitemap.xml`).
 
 ---
 
 ## 1. Требования к серверу
 
-- **Node.js 22.5+** (рекомендуется **Node.js 22 LTS / 24 LTS** — используется встроенный быстрый драйвер `node:sqlite` без нативной компиляции).
-- Минимум 1–2 ГБ RAM (на Fornex WEB-50 используется 2 ГБ RAM — загрузка тяжёлых 4K-видео до 5 ГБ работает чанками по 8 МБ прямо на диск без нагрузки на память).
+- **Node.js 18, 20, 22 или 24** (на Node 22.5+ используется встроенный SQLite `data/studio.db`; на Node 18/20 автоматически включается встроенное файловое хранилище `data/studio-store.json` — без нативной компиляции C++).
 
 ---
 
-## 2. Как скачать и загрузить на сервер
+## 2. Настройка на виртуальном хостинге Fornex (cPanel → Setup Node.js App)
 
-1. В AI Studio нажмите **Download App** (скачать ZIP-архив проекта).
-2. На локальном компьютере или сразу на сервере распакуйте архив (папку `node_modules` и `dist` при необходимости можно пересобрать прямо на сервере).
-3. Создайте файл `.env` в корне проекта (на основе `.env.example`):
-
-```env
-PORT=3000
-NODE_ENV=production
-ADMIN_PASSCODE=ваш_надежный_пароль_админа
-```
-
-*(Если оставить `ADMIN_PASSCODE=` пустым, при первом заходе на `https://ваш-домен/admin` откроется экран первичной установки пароля с сохранением в SQLite).*
-
----
-
-## 3. Сборка и запуск
-
-В корне проекта выполните:
+1. Загрузите файлы проекта в папку сайта (без `node_modules`).
+2. В cPanel откройте **Setup Node.js App** → **Create Application**:
+   - **Node.js version:** выберите самую свежую доступную (18.x / 20.x / 22.x).
+   - **Application mode:** `Production`
+   - **Application root:** папка, куда залили файлы сайта
+   - **Application URL:** ваш домен
+   - **Application startup file:** `app.js` (или `dist/server.cjs`)
+   - **Environment variables:** при желании добавьте `ADMIN_PASSCODE` = ваш пароль (или оставьте пустым, чтобы задать при первом входе в `/admin`).
+3. Нажмите **Create / Save**, затем нажмите **Run NPM Install** (или в терминале перейдите в папку проекта и выполните):
 
 ```bash
 npm install
 npm run build
-npm start
 ```
 
-Команда `npm run build` собирает клиентскую часть (Vite → `dist/`) и сервер (`server.ts` → `dist/server.cjs`).
-Команда `npm start` запускает `node dist/server.cjs`.
+4. После завершения сборки нажмите **Restart** в панели **Setup Node.js App**.
+5. Проверьте работу по адресу `https://ваш-домен/api/health`.
 
-### Если на Fornex используется панель cPanel (Setup Node.js App)
-- **Node.js version:** выберите `22.x`
-- **Application mode:** `Production`
-- **Application startup file:** `dist/server.cjs`
-- После `npm install` и `npm run build` нажмите **Restart** в панели Node.js App.
+---
 
-### Если используется VPS + PM2 + Nginx
-Запуск в фоне через PM2:
+## 3. Настройка на VPS (SSH + PM2 + Nginx)
+
+1. В папке проекта выполните:
 
 ```bash
+cp .env.example .env
+nano .env
+```
+
+Укажите `PORT=3000`, `NODE_ENV=production` и нужный `ADMIN_PASSCODE=...`.
+
+2. Соберите и запустите:
+
+```bash
+npm install
+npm run build
 npm install -g pm2
 pm2 start dist/server.cjs --name synthese-studio
 pm2 save
 pm2 startup
 ```
 
-Пример конфига Nginx перед Node.js (с поддержкой загрузки видео чанками до 5 ГБ и range-стриминга видеоплееру):
-
-```nginx
-server {
-    listen 80;
-    server_name ваш-домен.ru www.ваш-домен.ru;
-
-    client_max_body_size 25M;
-    proxy_read_timeout 300s;
-    proxy_send_timeout 300s;
-
-    location / {
-        proxy_pass http://127.0.0.1:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-Host $host;
-    }
-}
-```
-
-После настройки Nginx выпустите бесплатный SSL-сертификат: `certbot --nginx -d ваш-домен.ru -d www.ваш-домен.ru`.
+3. В Nginx настройте проксирование на `127.0.0.1:3000` с `client_max_body_size 25M;` (видео до 5 ГБ передаются чанками по 8 МБ) и `proxy_read_timeout 300s;`.
 
 ---
 
-## 4. Что важно сохранять при обновлениях (бэкапы)
+## 4. Если запуск в панели/терминале не срабатывает
 
-Все данные сайта, заявки и загруженные фото/видео лежат в папке `data/`:
-- `data/studio.db` — база SQLite (контент, кейсы, услуги, настройки SEO и счётчиков, заявки CRM, аналитика).
-- `data/uploads/` — все фото и 4K-видео, загруженные через админку.
-
-Перед любым обновлением кода сохраняйте папку `data/` (а также в админке `/admin` → «Калькулятор и Бэкап» можно в любой момент скачать полный JSON-бэкап настроек и заявок).
+- **Команда запуска:** запускайте **только собранный файл** (`npm start` или `node app.js` / `node dist/server.cjs`) после `npm run build`, а не `npm run dev` (dev-сервер не предназначен для продакшена).
+- **Если панель выдаёт ошибку при `npm install` на тарифе WEB-50 из-за памяти (LVE RAM):** соберите `npm run build` на локальном компьютере и залейте на сервер уже готовую папку `dist/` + выполните в панели **Run NPM Install** (либо залейте `node_modules` под Linux x64).
+- **Если в cPanel нет кнопки «Setup Node.js App»:** значит на данном тарифе активен только PHP без запуска Node.js-процессов — для бэкенда нужен тариф с поддержкой Node.js App или минимальный VPS.
